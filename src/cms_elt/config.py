@@ -50,11 +50,12 @@ class DatasetSpec:
     which is exactly why CMS recommends it for automated scripts. The numeric
     `index` is 0 for all current Provider Data Catalog datasets.
     """
-    name: str            # internal short name, used for table + file naming
-    dataset_id: str      # stable CMS dataset id
-    index: int           # distribution index (0 for all current datasets)
-    natural_key: str     # column that uniquely identifies a row (for idempotency)
+    name: str                        # internal short name, used for table + file naming
+    dataset_id: str                  # stable CMS dataset id
+    index: int                       # distribution index (0 for all current datasets)
+    natural_key: str                 # column that uniquely identifies a row (for idempotency)
     description: str
+    has_ownership_scd: bool = False  # maintain SCD Type 2 ownership history for this dataset
 
 
 # Datasets the pipeline ingests. Starting with mortality-relevant hospital data
@@ -73,5 +74,6 @@ DATASETS: dict[str, DatasetSpec] = {
         index=0,
         natural_key="facility_id",
         description="Hospital General Information (ownership, type, location)",
+        has_ownership_scd=True,
     ),
 }

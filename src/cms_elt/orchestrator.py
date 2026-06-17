@@ -31,6 +31,7 @@ from cms_elt.state import (
     record_run,
     set_watermark,
 )
+from cms_elt.transform.scd import apply_ownership_scd
 from cms_elt.transform.transform import build_mart
 
 
@@ -88,6 +89,10 @@ def _run_one(con, extractor, spec: DatasetSpec, force: bool) -> RunRecord:
         # ---- Load (raw + idempotent staging upsert) ---------------------------
         load_raw(con, spec, result)
         staged = upsert_staging(con, spec, result)
+
+        # ---- SCD history (runs before mart so history is always current) ------
+        if spec.has_ownership_scd:
+            apply_ownership_scd(con, f"stg_{spec.name}", result.source_modified)
 
         # ---- Transform --------------------------------------------------------
         mart = f"mart_{spec.name}"

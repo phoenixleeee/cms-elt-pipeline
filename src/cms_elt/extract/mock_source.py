@@ -42,13 +42,20 @@ def write_mock_dataset(
     n_rows: int = 25,
     modified: str = "2026-01-01",
     extra_rows: int = 0,
+    ownership_overrides: dict[str, str] | None = None,
 ) -> None:
     """Write a fixture file imitating the CMS metastore + datastore responses.
 
     extra_rows simulates new facilities appearing in a later refresh.
+    ownership_overrides maps facility_id strings to ownership values, letting
+    tests force a specific facility to a specific ownership for SCD testing.
     """
     total = n_rows + extra_rows
     rows = [_make_row(i, modified) for i in range(total)]
+    if ownership_overrides:
+        for row in rows:
+            if row["facility_id"] in ownership_overrides:
+                row["ownership"] = ownership_overrides[row["facility_id"]]
     payload = {
         "meta": {"identifier": spec.dataset_id, "modified": modified},
         "count": total,
