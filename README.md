@@ -5,6 +5,10 @@ An incremental, idempotent ELT pipeline that ingests CMS hospital quality data
 DuckDB warehouse, transforms it into an analysis-ready mart, and monitors its
 own data quality and freshness.
 
+The pipeline runs against the live CMS Provider Data Catalog API and has
+ingested ~96,000 rows across ~5,400 hospitals. A mock mode is available for
+offline development and CI.
+
 The dataset choice is deliberate: hospital ownership versus risk-adjusted
 mortality is a question with real econometric content, so the pipeline feeds
 analysis worth doing rather than being a throwaway demo.
@@ -76,6 +80,41 @@ CMS_SOURCE_MODE=live python -m cms_elt.cli run
 > Note: the live API host (`data.cms.gov`) must be reachable from wherever you
 > run it. The mock mode exists so the full pipeline is runnable and testable
 > without network access.
+
+## What the live data surfaced
+
+Running against real CMS data exposed four issues that the mock fixtures masked.
+Fixing them was the point — the pipeline's quality contracts existed precisely
+to catch silent data corruption before it advanced the watermark.
+
+**Composite natural key on `complications_deaths` (silent data loss)**
+The most consequential issue. The real dataset has ~95,840 rows — roughly 18
+measures per hospital, one row per `(facility_id, measure_id)` pair. The
+original config declared `natural_key="facility_id"` (single column), so the
+idempotent UPSERT silently kept only the *last* measure loaded per hospital,
+discarding the other 17. No error was raised; the row count just looked wrong.
+The primary-key uniqueness check flagged it. Fix: composite key
+`["facility_id", "measure_id"]` in config, with cascading changes to the
+loader, transform, and quality-check layers.
+
+**`hospital_ownership` → `ownership` column rename**
+The live API returns `hospital_ownership`; the SCD history table and transforms
+expected `ownership`. Fixed by adding a `_COLUMN_RENAMES` normalization step
+in the live extractor so the rest of the pipeline never sees the upstream name.
+
+**`score_in_range` DQ bound too tight**
+The original check rejected `score > 100`, which was reasonable for simple
+rates but wrong for the real data: CMS includes counts and adjusted rates that
+legitimately exceed 100 (observed maximum: 259.01). The upper bound was
+removed; the check now only rejects negative scores.
+
+**Stale staging schema after mock → live transition**
+The mock fixtures for `hospital_general` included `score`, `measure_id`, and
+`denominator` columns that the live API doesn't return. With those stale columns
+present in the staging table, the mart transform's `WHERE TRY_CAST(score AS
+DOUBLE) IS NOT NULL` clause filtered out every real row. Fixed by detecting
+columns in staging that are absent from the current extract and dropping/
+recreating the staging table on the next run.
 
 ## Usage
 
