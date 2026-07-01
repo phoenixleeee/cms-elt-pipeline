@@ -23,6 +23,9 @@ def build_mart(con: duckdb.DuckDBPyConnection, spec: DatasetSpec) -> int:
 
     cols = {r[1] for r in con.execute(f"PRAGMA table_info('{stg}');").fetchall()}
 
+    key_cols = [spec.natural_key] if isinstance(spec.natural_key, str) else list(spec.natural_key)
+    key_col_set = set(key_cols)
+
     # Only the complications_deaths-shaped data has score/ownership; guard so the
     # transform is safe across datasets with different columns.
     has_score = "score" in cols
@@ -42,9 +45,10 @@ def build_mart(con: duckdb.DuckDBPyConnection, spec: DatasetSpec) -> int:
         if has_ownership else "'unknown' AS ownership_class"
     )
 
-    select_extra = ", ".join(
-        c for c in ("facility_name", "state", "measure_id", "denominator") if c in cols
-    )
+    # Key columns are selected first; exclude them from the extras to avoid duplicates.
+    key_select = ",\n            ".join(f'"{c}"' for c in key_cols)
+    extra_candidates = ("facility_name", "state", "measure_id", "denominator")
+    select_extra = ", ".join(c for c in extra_candidates if c in cols and c not in key_col_set)
     select_extra = (", " + select_extra) if select_extra else ""
 
     con.execute(f"DROP TABLE IF EXISTS {mart};")
@@ -52,7 +56,7 @@ def build_mart(con: duckdb.DuckDBPyConnection, spec: DatasetSpec) -> int:
         f"""
         CREATE TABLE {mart} AS
         SELECT
-            "{spec.natural_key}" AS facility_id
+            {key_select}
             {select_extra},
             {score_expr},
             {ownership_expr}

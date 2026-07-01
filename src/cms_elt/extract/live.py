@@ -95,15 +95,21 @@ class LiveCMSExtractor:
         )
 
 
+# CMS uses inconsistent names across endpoints; map live API names → pipeline canonical names.
+_COLUMN_RENAMES: dict[str, str] = {
+    "hospital_ownership": "ownership",
+}
+
+
 def _normalize_keys(rows: list[dict]) -> list[dict]:
-    """Lowercase + snake_case the column names CMS returns.
+    """Lowercase + snake_case the column names CMS returns, then apply canonical renames.
 
     CMS column headers arrive in inconsistent casing/spacing across datasets;
     normalizing at the edge keeps every downstream stage simple.
     """
     out = []
     for r in rows:
-        out.append({_snake(k): v for k, v in r.items()})
+        out.append({_COLUMN_RENAMES.get(_snake(k), _snake(k)): v for k, v in r.items()})
     return out
 
 

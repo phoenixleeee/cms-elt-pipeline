@@ -99,7 +99,7 @@ def _run_one(con, extractor, spec: DatasetSpec, force: bool) -> RunRecord:
         build_mart(con, spec)
 
         # ---- Quality ----------------------------------------------------------
-        checks = run_quality_checks(con, mart)
+        checks = run_quality_checks(con, mart, spec)
         failed = [c for c in checks if not c.passed]
         check_summary = "; ".join(f"{c.check}:{'OK' if c.passed else 'FAIL'}" for c in checks)
 

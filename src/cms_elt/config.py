@@ -53,7 +53,7 @@ class DatasetSpec:
     name: str                        # internal short name, used for table + file naming
     dataset_id: str                  # stable CMS dataset id
     index: int                       # distribution index (0 for all current datasets)
-    natural_key: str                 # column that uniquely identifies a row (for idempotency)
+    natural_key: "str | list[str]"   # column(s) that uniquely identify a row (for idempotency)
     description: str
     has_ownership_scd: bool = False  # maintain SCD Type 2 ownership history for this dataset
 
@@ -65,7 +65,7 @@ DATASETS: dict[str, DatasetSpec] = {
         name="complications_deaths",
         dataset_id="ynj2-r877",
         index=0,
-        natural_key="facility_id",
+        natural_key=["facility_id", "measure_id"],  # real API: one row per (facility, measure)
         description="Complications and Deaths - Hospital (mortality + complication measures)",
     ),
     "hospital_general": DatasetSpec(
