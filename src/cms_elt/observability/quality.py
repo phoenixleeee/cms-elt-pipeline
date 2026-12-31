@@ -1,12 +1,4 @@
-"""Data quality contracts.
-
-Lightweight validation run against the mart after each transform. Failures are
-reported (and counted) rather than silently ignored, which is the difference
-between a pipeline you can trust and one that quietly serves bad numbers.
-
-Each check returns a DQResult; the orchestrator logs them and can decide to
-fail the run if a critical check fails.
-"""
+"""Check mart keys, row counts and scores."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -34,11 +26,9 @@ def run_quality_checks(
 
     cols = {r[1] for r in con.execute(f"PRAGMA table_info('{mart}');").fetchall()}
 
-    # 1. Table is non-empty.
     n = int(con.execute(f"SELECT count(*) FROM {mart};").fetchone()[0])
     results.append(DQResult("non_empty", n > 0, f"{n} rows"))
 
-    # 2. Primary key uniqueness on the dataset's natural key (single or composite).
     if spec is not None:
         key_cols = [spec.natural_key] if isinstance(spec.natural_key, str) else list(spec.natural_key)
         key_cols_present = [c for c in key_cols if c in cols]
@@ -68,9 +58,7 @@ def run_quality_checks(
         )
         results.append(DQResult("pk_unique", dupes == 0, f"{dupes} duplicate keys"))
 
-    # 3. Score must be non-negative. CMS measures include rates and ratios that
-    #    legitimately exceed 100 (e.g. days, per-100K counts), so only a floor of 0
-    #    is a meaningful invariant across all measure types.
+    # Rates per 100,000 can exceed 100.
     if "score_numeric" in cols:
         bad = int(
             con.execute(

@@ -1,18 +1,4 @@
-"""Slowly-changing dimension (SCD Type 2) for hospital ownership.
-
-Instead of overwriting the ownership column on each load, this module maintains
-a history table that records every distinct ownership period for each facility,
-with effective_from / effective_to date boundaries.
-
-The merge is two steps, both idempotent:
-  1. Close any open period whose ownership no longer matches the staging row.
-  2. Open a new period for any facility that has no open period with the
-     current ownership value.
-
-Running twice with identical source data produces no new rows because the
-NOT EXISTS guard in step 2 and the ON CONFLICT DO NOTHING clause together
-prevent duplicates even on a forced re-run.
-"""
+"""Track ownership periods by facility."""
 from __future__ import annotations
 
 import duckdb
@@ -59,7 +45,6 @@ def apply_ownership_scd(
     """
     _ensure_history_table(con)
 
-    # Step 1: close open periods where ownership has changed.
     con.execute(
         f"""
         UPDATE {HISTORY_TABLE} h
@@ -75,7 +60,6 @@ def apply_ownership_scd(
         [source_modified],
     )
 
-    # Step 2: open new periods for changed or brand-new facilities.
     con.execute(
         f"""
         INSERT INTO {HISTORY_TABLE}

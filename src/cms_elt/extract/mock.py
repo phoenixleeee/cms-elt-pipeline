@@ -1,9 +1,4 @@
-"""Mock extractor: reads local fixtures using the same interface as the live one.
-
-Because it implements the identical interface (get_source_modified / extract),
-the orchestrator cannot tell the difference. Swapping live<->mock is a config
-flag, not a code change.
-"""
+"""Read local JSON fixtures."""
 from __future__ import annotations
 
 import json
@@ -32,12 +27,12 @@ class MockCMSExtractor:
         return ExtractResult(
             source_modified=str(payload["meta"]["modified"]),
             rows=rows,
-            row_count=len(rows),
+            row_count=int(payload["count"]),
         )
 
 
 def get_extractor(source_mode: str):
-    """Factory: return the right extractor for the configured mode."""
+    """Select the source implementation."""
     if source_mode == "live":
         from cms_elt.extract.live import LiveCMSExtractor
         return LiveCMSExtractor()

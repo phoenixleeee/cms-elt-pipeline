@@ -1,14 +1,4 @@
-"""Transform stage (the 'T' in ELT).
-
-Builds an analysis-ready 'mart' table from typed staging. Transforms run inside
-the warehouse in SQL (the modern ELT pattern) rather than in Python, so they
-operate on the full dataset efficiently and stay close to the data.
-
-This is intentionally simple but real: it casts the mortality score to a numeric
-type, tidies ownership into a coarse for-profit / non-profit / government bucket
-(directly relevant to the hospital-ownership-vs-mortality question), and drops
-rows with no usable score.
-"""
+"""Build reporting tables from staged records."""
 from __future__ import annotations
 
 import duckdb
@@ -26,8 +16,6 @@ def build_mart(con: duckdb.DuckDBPyConnection, spec: DatasetSpec) -> int:
     key_cols = [spec.natural_key] if isinstance(spec.natural_key, str) else list(spec.natural_key)
     key_col_set = set(key_cols)
 
-    # Only the complications_deaths-shaped data has score/ownership; guard so the
-    # transform is safe across datasets with different columns.
     has_score = "score" in cols
     has_ownership = "ownership" in cols
 

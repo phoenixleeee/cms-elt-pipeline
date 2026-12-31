@@ -1,10 +1,4 @@
-"""Generate local fixtures that mimic the CMS datastore response shape.
-
-This lets the entire pipeline run, and lets tests exercise incremental loading,
-without any network access. The mock supports producing a 'changed' version of
-a dataset (new rows + mutated rows + bumped 'modified') so we can prove the
-watermark logic and idempotent upserts actually work.
-"""
+"""Generate local hospital and measure fixtures."""
 from __future__ import annotations
 
 import json
@@ -31,7 +25,6 @@ def _make_row(i: int, modified_tag: str) -> dict:
         "state": _STATES[i % len(_STATES)],
         "ownership": _OWNERSHIP_TYPES[i % len(_OWNERSHIP_TYPES)],
         "measure_id": "MORT_30_AMI",
-        # the 'score' moves when modified_tag changes, to simulate real updates
         "score": round(10 + rng.random() * 5 + (0.5 if modified_tag != "v1" else 0), 2),
         "denominator": rng.randint(100, 800),
     }
@@ -44,15 +37,16 @@ def write_mock_dataset(
     extra_rows: int = 0,
     ownership_overrides: dict[str, str] | None = None,
 ) -> None:
-    """Write a fixture file imitating the CMS metastore + datastore responses.
-
-    extra_rows simulates new facilities appearing in a later refresh.
-    ownership_overrides maps facility_id strings to ownership values, letting
-    tests force a specific facility to a specific ownership for SCD testing.
-    """
+    """Write a snapshot with optional ownership changes."""
     total = n_rows + extra_rows
     rows = [_make_row(i, modified) for i in range(total)]
-    if ownership_overrides:
+    for row in rows:
+        if spec.has_ownership_scd:
+            for field in ("measure_id", "score", "denominator"):
+                del row[field]
+        else:
+            del row["ownership"]
+    if spec.has_ownership_scd and ownership_overrides:
         for row in rows:
             if row["facility_id"] in ownership_overrides:
                 row["ownership"] = ownership_overrides[row["facility_id"]]

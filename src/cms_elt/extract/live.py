@@ -1,21 +1,4 @@
-"""Live extractor for the CMS Provider Data Catalog (DKAN) API.
-
-Endpoint shapes (verified against data.cms.gov docs):
-
-  Metadata (cheap, gives us 'modified'):
-    {BASE}/metastore/schemas/dataset/items/{dataset_id}
-
-  Data (paginated):
-    {BASE}/datastore/query/{dataset_id}/{index}?limit=&offset=
-
-We use the stable dataset_id (not the distribution id, which changes every
-refresh) exactly as CMS recommends for automated scripts.
-
-Reliability features a founder would expect from infrastructure:
-  - pagination over the full result set
-  - retry with exponential backoff on transient failures
-  - explicit timeout on every request
-"""
+"""Read CMS metadata and paginated records."""
 from __future__ import annotations
 
 import time
@@ -43,7 +26,6 @@ def _get_json(url: str, params: dict | None = None) -> dict:
     for attempt in range(HTTP_MAX_RETRIES):
         try:
             resp = requests.get(url, params=params, timeout=HTTP_TIMEOUT_SECONDS)
-            # 5xx and 429 are worth retrying; 4xx (except 429) are not.
             if resp.status_code >= 500 or resp.status_code == 429:
                 raise _RetryableError(f"HTTP {resp.status_code}")
             resp.raise_for_status()
@@ -59,17 +41,14 @@ def _get_json(url: str, params: dict | None = None) -> dict:
 
 
 class LiveCMSExtractor:
-    """Pulls real data from the CMS Provider Data Catalog API."""
+    """Read the CMS Provider Data Catalog."""
 
     def get_source_modified(self, spec: DatasetSpec) -> str:
         url = f"{CMS_API_BASE}/metastore/schemas/dataset/items/{spec.dataset_id}"
         meta = _get_json(url)
-        # 'modified' is an ISO-ish date string maintained by CMS per dataset.
-        modified = meta.get("modified")
+        modified = None if meta.get("error") else meta.get("modified")
         if not modified:
-            # Fall back to a stable hash of title+identifier so the pipeline
-            # still functions if the field is ever absent.
-            modified = str(meta.get("identifier") or spec.dataset_id)
+            raise ValueError("Missing CMS modification timestamp")
         return str(modified)
 
     def extract(self, spec: DatasetSpec) -> ExtractResult:
@@ -80,14 +59,19 @@ class LiveCMSExtractor:
         offset = 0
         while True:
             page = _get_json(base, params={"limit": PAGE_SIZE, "offset": offset})
-            results = page.get("results", [])
+            if page.get("error") or not isinstance(page.get("results"), list):
+                raise ValueError("Invalid CMS response")
+            if offset == 0:
+                total = int(page["count"])
+            if int(page["count"]) != total:
+                raise ValueError("CMS count changed during extraction")
+            results = page["results"]
             rows.extend(results)
-            # DKAN returns total under 'count'; stop when we've pulled it all.
-            total = page.get("count")
             offset += len(results)
-            if not results or (total is not None and offset >= int(total)):
+            if offset == total:
                 break
-
+            if not results or offset > total:
+                raise ValueError(f"Received {offset} of {total} CMS rows")
         return ExtractResult(
             source_modified=modified,
             rows=_normalize_keys(rows),
@@ -102,11 +86,7 @@ _COLUMN_RENAMES: dict[str, str] = {
 
 
 def _normalize_keys(rows: list[dict]) -> list[dict]:
-    """Lowercase + snake_case the column names CMS returns, then apply canonical renames.
-
-    CMS column headers arrive in inconsistent casing/spacing across datasets;
-    normalizing at the edge keeps every downstream stage simple.
-    """
+    """Normalize CMS field names before loading."""
     out = []
     for r in rows:
         out.append({_COLUMN_RENAMES.get(_snake(k), _snake(k)): v for k, v in r.items()})

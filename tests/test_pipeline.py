@@ -1,8 +1,4 @@
-"""Tests for the core infrastructure guarantees.
-
-These assert the properties that distinguish real infrastructure from a script:
-incremental skipping, idempotent reloads, and quality enforcement.
-"""
+"""Test dataset refreshes and ownership history."""
 from __future__ import annotations
 
 import duckdb
@@ -16,12 +12,12 @@ from cms_elt.orchestrator import run_pipeline
 
 @pytest.fixture(autouse=True)
 def isolated_warehouse(tmp_path, monkeypatch):
-    """Point the pipeline at a throwaway warehouse + fixture dir per test."""
+    """Use a temporary warehouse and fixture directory."""
     monkeypatch.setattr(config, "WAREHOUSE_PATH", tmp_path / "cms.duckdb")
     monkeypatch.setattr(config, "MOCK_DIR", tmp_path / "mock")
     (tmp_path / "mock").mkdir()
     # restrict to a single dataset for fast, focused tests
-    spec = DatasetSpec("complications_deaths", "ynj2-r877", 0, "facility_id", "test")
+    spec = config.DATASETS["complications_deaths"]
     monkeypatch.setattr(config, "DATASETS", {"complications_deaths": spec})
     yield spec
 
@@ -59,12 +55,11 @@ def test_changed_source_reloads_without_duplicates(isolated_warehouse):
     write_mock_dataset(spec, n_rows=10, modified="2026-02-01", extra_rows=3)
     runs = run_pipeline(source_mode="mock")
     assert runs[0].status == "success"
-    assert _count("stg_complications_deaths") == 13  # 10 updated in place + 3 new
-    # idempotency: no duplicate primary keys
+    assert _count("stg_complications_deaths") == 13  # 10 existing facilities and 3 new ones
     con = duckdb.connect(str(config.WAREHOUSE_PATH))
     dupes = con.execute(
-        "SELECT count(*) FROM (SELECT facility_id FROM stg_complications_deaths "
-        "GROUP BY facility_id HAVING count(*)>1)"
+        "SELECT count(*) FROM (SELECT facility_id, measure_id FROM stg_complications_deaths "
+        "GROUP BY facility_id, measure_id HAVING count(*)>1)"
     ).fetchone()[0]
     con.close()
     assert dupes == 0
@@ -77,12 +72,9 @@ def test_force_rerun_is_idempotent(isolated_warehouse):
     before = _count("stg_complications_deaths")
     run_pipeline(source_mode="mock", force=True)
     run_pipeline(source_mode="mock", force=True)
-    assert _count("stg_complications_deaths") == before  # never grows
+    assert _count("stg_complications_deaths") == before
 
 
-# ---------------------------------------------------------------------------
-# SCD ownership-history tests
-# ---------------------------------------------------------------------------
 
 @pytest.fixture()
 def scd_warehouse(tmp_path, monkeypatch):
@@ -130,7 +122,7 @@ def test_scd_first_load_creates_open_periods(scd_warehouse):
 
 
 def test_scd_ownership_change_creates_new_period(scd_warehouse):
-    """Changed ownership closes the old period and opens a new one — never overwrites."""
+    """An ownership change closes one period and opens the next."""
     spec = scd_warehouse
     # facility 10000 starts as "Voluntary non-profit - Private" (non_profit) via _make_row(0, ...)
     write_mock_dataset(spec, n_rows=5, modified="2026-01-01")
@@ -163,7 +155,7 @@ def test_scd_ownership_change_creates_new_period(scd_warehouse):
 
 
 def test_scd_unchanged_ownership_is_idempotent(scd_warehouse):
-    """Force-rerunning with identical source data never grows the history table."""
+    """Reloading the same snapshot leaves the history unchanged."""
     spec = scd_warehouse
     write_mock_dataset(spec, n_rows=5, modified="2026-01-01")
     run_pipeline(source_mode="mock")
@@ -172,3 +164,154 @@ def test_scd_unchanged_ownership_is_idempotent(scd_warehouse):
     run_pipeline(source_mode="mock", force=True)
 
     assert _count("stg_hospital_ownership_history") == 5
+
+
+def _fixture(spec, rows, modified="2026-03-01"):
+    import json
+
+    path = config.MOCK_DIR / f"{spec.name}.json"
+    path.write_text(json.dumps({
+        "meta": {"modified": modified}, "count": len(rows), "results": rows,
+    }))
+
+
+def test_measure_grain(isolated_warehouse):
+    spec = isolated_warehouse
+    rows = [{"facility_id": "010001", "measure_id": measure, "score": score}
+            for measure, score in [("A", "12"), ("B", "120"), ("C", "Not Available")]]
+    _fixture(spec, rows)
+    for force in (False, True):
+        run, = run_pipeline(force=force, source_mode="mock")
+        assert (run.status, run.rows_extracted, run.rows_loaded) == ("success", 3, 3)
+        with duckdb.connect(str(config.WAREHOUSE_PATH)) as con:
+            assert con.execute("SELECT measure_id, score_numeric FROM mart_complications_deaths "
+                               "ORDER BY measure_id").fetchall() == [("A", 12), ("B", 120)]
+    _fixture(spec, rows[:1], "2026-04-01")
+    assert run_pipeline(source_mode="mock")[0].rows_loaded == 1
+    assert _count("stg_complications_deaths") == 1
+
+
+def _snapshot():
+    tables = ["raw_complications_deaths", "stg_complications_deaths",
+              "mart_complications_deaths", "_pipeline_watermark"]
+    with duckdb.connect(str(config.WAREHOUSE_PATH)) as con:
+        return [con.execute(f"SELECT * FROM {table} ORDER BY ALL").fetchall() for table in tables]
+
+
+@pytest.mark.parametrize("failure", ["duplicate", "negative", "missing_key", "blank_key"])
+def test_failed_refresh(isolated_warehouse, failure):
+    spec = isolated_warehouse
+    write_mock_dataset(spec, n_rows=2)
+    assert run_pipeline(source_mode="mock")[0].status == "success"
+    before = _snapshot()
+    row = {"facility_id": "123", "measure_id": "A", "score": "1"}
+    if failure == "negative":
+        row["score"] = "-1"
+    if failure == "missing_key":
+        del row["measure_id"]
+    if failure == "blank_key":
+        row["measure_id"] = " "
+    _fixture(spec, [row, row] if failure == "duplicate" else [row])
+    for _ in range(2):
+        run, = run_pipeline(source_mode="mock")
+        assert (run.status, run.rows_loaded) == ("failed", 0)
+        assert _snapshot() == before
+    assert _count("_pipeline_runs") == 3
+
+
+def test_fixture_schema(scd_warehouse):
+    from cms_elt.extract.mock import MockCMSExtractor
+
+    write_mock_dataset(scd_warehouse)
+    row = MockCMSExtractor().extract(scd_warehouse).rows[0]
+    assert "ownership" in row
+    assert not {"score", "measure_id", "denominator"}.intersection(row)
+
+
+@pytest.mark.parametrize("failure", ["http", "partial", "metadata", "error_body"])
+def test_live_failure_exit(isolated_warehouse, monkeypatch, failure):
+    import sys
+    import requests
+    from cms_elt import cli
+    from cms_elt.extract import live
+
+    run_pipeline(source_mode="mock")
+    before = _snapshot()
+    monkeypatch.setattr(config, "SOURCE_MODE", "live")
+    monkeypatch.setattr(sys, "argv", ["cms_elt", "run"])
+    monkeypatch.setattr(live.time, "sleep", lambda seconds: None)
+    row = {"facility_id": "001", "measure_id": "A", "score": "2"}
+
+    def response(url, params, timeout):
+        import json
+        result = requests.Response()
+        result.status_code = 500 if failure == "http" else 200
+        if params is None:
+            body = {} if failure == "metadata" else {"modified": "2026-05-01"}
+        elif params["offset"]:
+            body = {"results": [], "count": 2}
+        else:
+            body = {"results": [row], "count": 2 if failure == "partial" else 1}
+            if failure == "error_body":
+                body["error"] = "query failed"
+        result._content = json.dumps(body).encode()
+        return result
+
+    monkeypatch.setattr(live.requests, "get", response)
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+    assert exit_info.value.code == 1
+    assert _snapshot() == before
+    with duckdb.connect(str(config.WAREHOUSE_PATH)) as con:
+        assert con.execute("SELECT count(*) FROM _pipeline_runs WHERE status='failed'").fetchone() == (1,)
+
+
+def test_rejects_count_mismatch(isolated_warehouse):
+    import json
+
+    spec = isolated_warehouse
+    write_mock_dataset(spec, n_rows=2)
+    path = config.MOCK_DIR / f"{spec.name}.json"
+    payload = json.loads(path.read_text())
+    assert "ownership" not in payload["results"][0]
+    payload["count"] = 3
+    path.write_text(json.dumps(payload))
+    run, = run_pipeline(source_mode="mock")
+    assert run.status == "failed"
+    assert _count("_pipeline_watermark") == 0
+
+
+def test_history_rollback(scd_warehouse, monkeypatch):
+    from cms_elt import orchestrator
+
+    write_mock_dataset(scd_warehouse, n_rows=2)
+    assert run_pipeline(source_mode="mock")[0].status == "success"
+    before = _history_rows("10000")
+    write_mock_dataset(scd_warehouse, n_rows=2, modified="2026-04-01",
+                       ownership_overrides={"10000": "Proprietary"})
+
+    def fail_transform(con, spec):
+        raise RuntimeError("transform failed")
+
+    monkeypatch.setattr(orchestrator, "build_mart", fail_transform)
+    assert run_pipeline(source_mode="mock")[0].status == "failed"
+    assert _history_rows("10000") == before
+
+
+def test_paginated_live_measures(isolated_warehouse, monkeypatch):
+    from cms_elt.extract import live
+
+    def get_page(url, params=None):
+        if params is None:
+            return {"modified": "2026-05-01"}
+        measure = ["A", "B"][params["offset"]]
+        row = {"Facility ID": "001", "Measure ID": measure, "Score": "12"}
+        return {"count": "2", "results": [row]}
+
+    monkeypatch.setattr(live, "_get_json", get_page)
+    run, = run_pipeline(source_mode="live")
+    assert (run.status, run.rows_loaded) == ("success", 2)
+    with duckdb.connect(str(config.WAREHOUSE_PATH)) as con:
+        assert con.execute("SELECT facility_id, measure_id FROM mart_complications_deaths "
+                           "ORDER BY measure_id").fetchall() == [("001", "A"), ("001", "B")]
+    assert run_pipeline(source_mode="live")[0].status == "skipped"

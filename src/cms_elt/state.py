@@ -1,14 +1,4 @@
-"""Pipeline state: watermarks and run history.
-
-The watermark is the heart of incremental loading. After each successful run
-for a dataset we record the source's `modified` timestamp. On the next run we
-compare the source's current `modified` against the stored watermark and skip
-the dataset entirely if nothing has changed. This is what stops the pipeline
-from re-downloading 50M rows every night to capture a handful of changes.
-
-Run history gives us observability: every run writes a row recording what
-happened, how many records moved, and whether it succeeded.
-"""
+"""Store run history and source modification timestamps."""
 from __future__ import annotations
 
 import datetime as dt
@@ -18,7 +8,7 @@ import duckdb
 
 
 def init_state_tables(con: duckdb.DuckDBPyConnection) -> None:
-    """Create the bookkeeping tables if they don't exist. Idempotent."""
+    """Create missing state tables."""
     con.execute(
         """
         CREATE TABLE IF NOT EXISTS _pipeline_watermark (
@@ -46,7 +36,7 @@ def init_state_tables(con: duckdb.DuckDBPyConnection) -> None:
 
 
 def get_watermark(con: duckdb.DuckDBPyConnection, dataset_name: str) -> str | None:
-    """Return the last-seen source 'modified' value, or None if never loaded."""
+    """Return the last successful source version, if any."""
     row = con.execute(
         "SELECT source_modified FROM _pipeline_watermark WHERE dataset_name = ?",
         [dataset_name],

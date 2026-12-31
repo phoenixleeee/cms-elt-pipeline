@@ -1,17 +1,4 @@
-"""Orchestrator: run the incremental ELT for each configured dataset.
-
-Flow per dataset:
-  1. Ask the source for its current 'modified' timestamp (cheap).
-  2. Compare to the stored watermark. If unchanged -> SKIP (this is the
-     incremental gate; it is what avoids reprocessing unchanged data).
-  3. Otherwise: extract -> load raw -> idempotent upsert to staging ->
-     transform to mart -> run data-quality checks.
-  4. Record the run and advance the watermark on success.
-
-Designed so a crash mid-run is safe: raw is rebuilt, staging upserts are
-idempotent, and the watermark only advances after everything succeeds, so the
-next run simply redoes the work rather than skipping it.
-"""
+"""Refresh each changed dataset in a separate transaction."""
 from __future__ import annotations
 
 import datetime as dt
@@ -22,7 +9,7 @@ import duckdb
 from cms_elt import config
 from cms_elt.config import DatasetSpec
 from cms_elt.extract.mock import get_extractor
-from cms_elt.load.loader import load_raw, upsert_staging
+from cms_elt.load.loader import load_raw, replace_staging
 from cms_elt.observability.quality import run_quality_checks
 from cms_elt.state import (
     RunRecord,
@@ -40,7 +27,6 @@ def run_pipeline(force: bool = False, source_mode: str | None = None) -> list[Ru
     mode = source_mode or config.SOURCE_MODE
     extractor = get_extractor(mode)
 
-    # Mock mode needs fixtures present.
     if mode == "mock":
         from cms_elt.extract.mock_source import ensure_default_fixtures
         ensure_default_fixtures(config.DATASETS)
@@ -74,44 +60,53 @@ def _run_one(con, extractor, spec: DatasetSpec, force: bool) -> RunRecord:
         record_run(con, rec)
         return rec
 
+    in_transaction = False
+    extracted = 0
     try:
         current_modified = extractor.get_source_modified(spec)
         stored = get_watermark(con, spec.name)
 
-        # ---- Incremental gate -------------------------------------------------
         if not force and stored is not None and stored == current_modified:
             return _finish("skipped", 0, 0,
                            f"source unchanged (modified={current_modified})")
 
-        # ---- Extract ----------------------------------------------------------
         result = extractor.extract(spec)
 
-        # ---- Load (raw + idempotent staging upsert) ---------------------------
+        extracted = len(result.rows)
+        if current_modified != result.source_modified:
+            raise ValueError("Source version changed during extraction")
+        con.execute("BEGIN")
+        in_transaction = True
         load_raw(con, spec, result)
-        staged = upsert_staging(con, spec, result)
+        staged = replace_staging(con, spec, result)
 
-        # ---- SCD history (runs before mart so history is always current) ------
         if spec.has_ownership_scd:
             apply_ownership_scd(con, f"stg_{spec.name}", result.source_modified)
 
-        # ---- Transform --------------------------------------------------------
         mart = f"mart_{spec.name}"
-        build_mart(con, spec)
+        mart_count = build_mart(con, spec)
+        raw_count = con.execute(f"SELECT count(*) FROM raw_{spec.name}").fetchone()[0]
+        expected = staged
+        if spec.name == "complications_deaths":
+            expected = con.execute(
+                f"SELECT count(*) FROM stg_{spec.name} WHERE TRY_CAST(score AS DOUBLE) IS NOT NULL"
+            ).fetchone()[0]
+        if raw_count != extracted or staged != extracted or mart_count != expected:
+            raise ValueError(f"Row count mismatch: {extracted=}, {raw_count=}, {staged=}, "
+                             f"{expected=}, {mart_count=}")
 
-        # ---- Quality ----------------------------------------------------------
         checks = run_quality_checks(con, mart, spec)
         failed = [c for c in checks if not c.passed]
         check_summary = "; ".join(f"{c.check}:{'OK' if c.passed else 'FAIL'}" for c in checks)
 
         if failed:
-            # Do NOT advance the watermark on a quality failure; force a retry next run.
-            return _finish("failed", result.row_count, staged,
-                           f"quality failed [{check_summary}]")
+            raise ValueError(f"Quality checks failed [{check_summary}]")
 
-        # ---- Advance watermark on success ------------------------------------
         set_watermark(con, spec.name, current_modified, staged)
-        return _finish("success", result.row_count, staged,
-                       f"loaded; checks [{check_summary}]")
-
-    except Exception as exc:  # noqa: BLE001 - we want to record any failure
-        return _finish("failed", 0, 0, f"error: {exc}")
+        record = _finish("success", extracted, staged, f"loaded; checks [{check_summary}]")
+        con.execute("COMMIT")
+        return record
+    except Exception as exc:
+        if in_transaction:
+            con.execute("ROLLBACK")
+        return _finish("failed", extracted, 0, f"error: {exc}")
